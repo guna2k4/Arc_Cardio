@@ -1,204 +1,136 @@
 """
-Pharmacist Expert tools — safety shield against Drug-Drug Interactions (DDIs)
-and allergic reactions.
-
-check_drug_interactions — Hybrid safety check:
-    Step A (Structured): Cross-references proposed drug against patient's
-                         known allergies from FHIR (AllergyIntolerance).
-    Step B (AI/RAG):     Uses an AI model loaded with pharmacology knowledge
-                         to detect dangerous chemical interactions between the
-                         proposed drug and the patient's full active medication list.
-
-    Returns SAFE | WARNING | HARD_STOP with full clinical reasoning.
-
-HARD_STOP is non-negotiable — the Orchestrator must block the workflow.
+Pharmacist Expert Tool — Demo Mode
+Two-step hybrid safety check:
+  Step A: Allergy cross-reactivity check (extracted from transcript)
+  Step B: Drug-Drug Interaction check (extracted from transcript)
+Works entirely from clinical transcript. No FHIR or external DB needed.
 """
 import json
 import logging
 import os
 
 import litellm
-from google.adk.tools import ToolContext
-
-from shared.tools.fhir import _get_fhir_context
 
 logger = logging.getLogger(__name__)
 
-
-# ── Pharmacology Knowledge Base (Simulated RAG) ────────────────────────────────
-# Source: Clinical pharmacology references (Lexicomp / Micromedex equivalent)
-# For production: Replace with a real vector DB query against pharmacology corpus.
-
 _PHARMACOLOGY_KNOWLEDGE = """
-=== Critical Drug-Drug Interactions & Allergy Cross-Reactivities ===
+=== Critical Drug Interactions & Allergy Cross-Reactivities ===
 
-ANTICOAGULANTS — Warfarin (Coumadin):
-- Warfarin + ANY antibiotic (Bactrim/TMP-SMX, Metronidazole, Fluconazole, Ciprofloxacin):
-  HARD STOP: Antibiotics inhibit Warfarin metabolism → INR spikes → severe/fatal bleeding.
-  Bactrim (Trimethoprim-Sulfamethoxazole) is ESPECIALLY dangerous — inhibits CYP2C9.
-- Warfarin + NSAIDs (Ibuprofen, Naproxen): HARD STOP — additive bleeding risk.
-- Warfarin + Aspirin > 100mg: WARNING — monitor INR closely.
-- Warfarin + Amiodarone: HARD STOP — potentiates anticoagulation severely.
+ANTICOAGULANTS — Warfarin:
+- Warfarin + Bactrim/TMP-SMX: HARD_STOP — inhibits CYP2C9, INR spikes → fatal bleeding
+- Warfarin + any antibiotic (Metronidazole, Fluconazole, Cipro): HARD_STOP — bleeding risk
+- Warfarin + NSAIDs (Ibuprofen, Naproxen): HARD_STOP — additive bleeding
+- Warfarin + Amiodarone: HARD_STOP — potentiates anticoagulation severely
 
-ANTIDEPRESSANTS — Serotonin Syndrome Risk:
-- Any SSRI/SNRI (Sertraline, Venlafaxine, Fluoxetine) + Tramadol: HARD STOP — serotonin syndrome.
-- Any SSRI + Linezolid: HARD STOP — serotonin syndrome (Linezolid is an MAO inhibitor).
-- SNRI (Venlafaxine) + Stimulant (Adderall/Amphetamine): WARNING — tachycardia, serotonin risk.
-- Two SSRIs simultaneously: HARD STOP — serotonin syndrome.
+ANTIDEPRESSANTS — Serotonin Syndrome:
+- SSRI/SNRI (Sertraline, Venlafaxine, Fluoxetine) + Tramadol: HARD_STOP — serotonin syndrome
+- Any SSRI + Linezolid: HARD_STOP — MAO inhibitor interaction
+- Venlafaxine + Adderall/Amphetamine: WARNING — tachycardia, serotonin risk
+- Two SSRIs together: HARD_STOP — serotonin syndrome
 
-DIABETES MEDICATIONS:
-- Sulfonylurea (Glipizide, Glimepiride, Glyburide) + Sulfa allergy: HARD STOP.
-  Sulfonylureas contain a sulfonamide moiety. Patients with Sulfa allergy are at
-  high risk of cross-reactive hypersensitivity reaction.
-- Metformin + IV contrast dye (within 48hrs): WARNING — lactic acidosis risk; hold Metformin.
-- SGLT-2 inhibitor + loop diuretics (Furosemide): WARNING — dehydration/DKA risk; monitor closely.
-- Insulin + Alcohol: WARNING — hypoglycemia risk.
-
-ANTIBIOTICS:
-- Fluoroquinolones (Ciprofloxacin, Levofloxacin) + antacids/Mg/Zn: WARNING — reduced absorption.
-- Fluoroquinolones + Theophylline: WARNING — toxicity risk.
-- Aminoglycosides (Gentamicin) + loop diuretics: WARNING — nephrotoxicity/ototoxicity.
-- Macrolides (Azithromycin, Clarithromycin) + QT-prolonging drugs: WARNING — arrhythmia risk.
+DIABETES DRUGS:
+- Sulfonylurea (Glipizide, Glimepiride) + Sulfa allergy: HARD_STOP — cross-reactivity anaphylaxis
+- Metformin + IV contrast (within 48h): WARNING — lactic acidosis risk
+- SGLT-2 inhibitor + loop diuretics (Furosemide): WARNING — dehydration/DKA risk
 
 CARDIAC:
-- Digoxin + Amiodarone: HARD STOP — Digoxin toxicity (Amiodarone doubles Digoxin levels).
-- Beta-blockers + Verapamil/Diltiazem: HARD STOP — severe bradycardia, heart block.
-- Statins (Simvastatin, Lovastatin) + Macrolides or Azoles: HARD STOP — rhabdomyolysis.
-- ACE inhibitor + ARB: WARNING — dual RAAS blockade; acute kidney injury risk.
-- ACE inhibitor + Potassium-sparing diuretic (Spironolactone): WARNING — hyperkalemia.
-
-SEIZURE MEDICATIONS:
-- Carbamazepine + many drugs: WARNING — potent CYP inducer, reduces levels of many medications.
-- Phenytoin + Warfarin: HARD STOP — complex bidirectional interaction; unpredictable INR.
+- Digoxin + Amiodarone: HARD_STOP — doubles Digoxin levels → toxicity
+- Beta-blockers + Verapamil/Diltiazem: HARD_STOP — severe bradycardia, heart block
+- Statins (Simvastatin) + Macrolides or Azoles: HARD_STOP — rhabdomyolysis
+- ACE inhibitor + Spironolactone: WARNING — hyperkalemia risk
 
 OPIOIDS:
-- Any opioid + Benzodiazepine: HARD STOP — fatal respiratory depression (Black Box Warning).
-- Any opioid + CNS depressant (alcohol, muscle relaxants): WARNING — respiratory depression.
+- Any opioid + Benzodiazepine: HARD_STOP — fatal respiratory depression (Black Box)
+- Any opioid + CNS depressant: WARNING — respiratory depression
 
 ALLERGY CROSS-REACTIVITIES:
-- Sulfa allergy → Sulfonylureas (Glipizide, etc.), Thiazide diuretics, Furosemide: HARD STOP.
-- Penicillin allergy → Cephalosporins: WARNING (10% cross-reactivity — use with caution or avoid).
-- Aspirin/NSAID allergy → All NSAIDs: HARD STOP.
-- Codeine allergy → All opioids: WARNING — possible cross-reactivity.
+- Sulfa allergy → Sulfonylureas (Glipizide), Thiazides, Furosemide: HARD_STOP
+- Penicillin allergy → Cephalosporins: WARNING (10% cross-reactivity)
+- Aspirin/NSAID allergy → All NSAIDs: HARD_STOP
 """
 
 
-# ── AI drug interaction checker ────────────────────────────────────────────────
-
-def check_drug_interactions(
-    proposed_drug: str,
-    tool_context: ToolContext,
-) -> dict:
+def analyze_medication_safety(clinical_transcript: str) -> dict:
     """
-    Performs a hybrid safety check on a proposed drug prescription.
+    Performs a two-step hybrid safety check on the proposed prescription.
 
-    Step A — Structured allergy check: The proposed drug is cross-referenced
-    against the patient's known allergies from FHIR (AllergyIntolerance resources).
-    A Sulfa-class allergy against a Sulfonylurea will trigger an immediate HARD STOP.
+    Step A — Allergy check: Extracts the patient's known allergies from the
+    transcript and cross-references against the proposed drug for any
+    cross-reactivity risk (e.g. Sulfa allergy + Glipizide = HARD_STOP).
 
-    Step B — AI pharmacology check: An AI model with pharmacology knowledge
-    cross-references the proposed drug against the patient's full active medication
-    list. Detects dangerous Drug-Drug Interactions (DDIs) like the fatal
-    Warfarin + Bactrim combination.
+    Step B — Drug Interaction check: Extracts the patient's full current
+    medication list and checks for dangerous interactions with the proposed
+    drug (e.g. Warfarin + Bactrim = HARD_STOP).
+
+    Also reviews the patient's medical history and suggests the most
+    appropriate medication based on their full clinical picture.
 
     Args:
-        proposed_drug: The drug name and dose the doctor intends to prescribe.
-                       Example: "Bactrim DS 800/160mg twice daily for 7 days"
+        clinical_transcript: Full raw text from doctor notes or transcript.
+                             Should include current meds, allergies, diagnosis.
 
-    Returns a structured dict with:
-        - verdict:    "SAFE" | "WARNING" | "HARD_STOP"
-        - interaction: The specific interaction found (null if SAFE)
-        - reasoning:  Clinical explanation with pharmacological mechanism
-        - suggestion: Safer alternative drug recommendation if WARNING/HARD_STOP
-        - step:       "allergy_check" | "drug_interaction_check" (which step caught it)
+    Returns dict with verdict (SAFE/WARNING/HARD_STOP), interaction found,
+    reasoning, suggestion, and pharmacist recommendation.
     """
-    ctx = _get_fhir_context(tool_context)
-    if isinstance(ctx, dict):
-        allergies_context = "No FHIR patient data — no allergy check possible."
-        medications_context = "No FHIR patient data — drug interaction check on proposed drug only."
-        patient_id = "unknown"
-    else:
-        fhir_url, fhir_token, patient_id = ctx
-        allergies_context = f"Patient ID: {patient_id} | FHIR URL: {fhir_url}"
-        medications_context = allergies_context
+    logger.info("analyze_medication_safety called")
+    model = os.getenv("PHARMACIST_AGENT_MODEL", "gemini/gemini-2.5-flash")
 
-    # The agent calling this tool should have already called get_patient_allergies
-    # and get_active_medications and will include that data in the proposed_drug
-    # string via the orchestrator prompt. We pass them through to the AI below.
-
-    logger.info("tool_check_drug_interactions patient_id=%s drug=%s", patient_id, proposed_drug[:80])
-
-    model = os.getenv("PHARMACIST_AGENT_MODEL", os.getenv("HEALTHCARE_AGENT_MODEL", "gemini/gemini-2.5-flash"))
-
-    system_prompt = f"""You are a senior clinical pharmacist performing a medication safety check.
-This is a SAFETY-CRITICAL tool. A HARD_STOP verdict BLOCKS the prescription.
-A missed interaction can kill a patient. Be thorough and conservative.
+    system_prompt = f"""You are a senior clinical pharmacist — the last line of defence before a prescription is signed.
+Your job: read the full clinical transcript, extract patient history, current medications,
+known allergies, and proposed drug, then perform a two-step safety check.
 
 === PHARMACOLOGY KNOWLEDGE BASE ===
 {_PHARMACOLOGY_KNOWLEDGE}
 
-=== STRICT OUTPUT FORMAT ===
-Respond ONLY with a JSON object. No preamble, no markdown.
+=== OUTPUT FORMAT ===
+Respond ONLY with valid JSON. No markdown, no preamble.
 {{
   "verdict": "SAFE" | "WARNING" | "HARD_STOP",
-  "interaction": "<specific interaction found, null if SAFE>",
+  "extracted_info": {{
+    "patient_allergies": ["list of allergies found in transcript"],
+    "current_medications": ["list of current meds found in transcript"],
+    "proposed_drug": "<drug doctor wants to prescribe>",
+    "relevant_history": "<any relevant medical history for drug choice>"
+  }},
+  "step_triggered": "allergy_check" | "drug_interaction_check" | "none",
+  "interaction_found": "<specific interaction, or null if SAFE>",
   "reasoning": "<pharmacological mechanism in 2 sentences>",
-  "suggestion": "<safer alternative with dose, null if SAFE>",
-  "step": "allergy_check" | "drug_interaction_check"
+  "suggestion": "<safer alternative with dose, or null if SAFE>",
+  "pharmacist_recommendation": "<your own professional recommendation based on full patient history>"
 }}
 
 VERDICT RULES:
-- SAFE: No known interactions or contraindications found.
-- WARNING: Interaction exists but manageable with monitoring or dose adjustment.
-- HARD_STOP: Dangerous interaction — prescription MUST be blocked. No exceptions.
+- SAFE      → no known interactions or contraindications
+- WARNING   → interaction exists but manageable with monitoring
+- HARD_STOP → dangerous interaction — prescription MUST be blocked
 
-ALWAYS check for:
-1. Allergy cross-reactivities (e.g. Sulfa allergy + Sulfonylurea = HARD_STOP)
-2. Drug-Drug Interactions with ALL listed current medications
-3. Drug class interactions even if specific drug isn't listed"""
-
-    user_message = (
-        f"Proposed Drug: {proposed_drug}\n\n"
-        f"Patient Context: {allergies_context}\n\n"
-        f"Perform the safety check and return the JSON verdict."
-    )
+IMPORTANT: Even if verdict is SAFE, always provide a pharmacist_recommendation
+based on the patient's full medical history and current medications."""
 
     try:
         response = litellm.completion(
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_message},
+                {"role": "user",   "content": f"Clinical Transcript:\n\n{clinical_transcript}"},
             ],
-            max_tokens=400,
-            temperature=0.0,  # Zero temperature — this is life-critical
+            max_tokens=600,
+            temperature=0.0,
         )
-        raw_text = response.choices[0].message.content or ""
-
-        clean = raw_text.strip()
+        raw = response.choices[0].message.content or ""
+        clean = raw.strip()
         if clean.startswith("```"):
             clean = clean.split("```")[1]
             if clean.startswith("json"):
                 clean = clean[4:]
-
         result = json.loads(clean.strip())
-        result["status"]           = "success"
-        result["patient_id"]       = patient_id
-        result["proposed_drug"]    = proposed_drug
+        result["status"] = "success"
+        result["agent"] = "Pharmacist Expert"
 
-        # Log HARD_STOPs prominently
         if result.get("verdict") == "HARD_STOP":
-            logger.warning(
-                "PHARMACIST_HARD_STOP patient_id=%s drug=%s interaction=%s",
-                patient_id, proposed_drug[:80], result.get("interaction", "unknown"),
-            )
+            logger.warning("HARD_STOP triggered: %s", result.get("interaction_found"))
 
         return result
-
     except Exception as e:
-        logger.error("check_drug_interactions error: %s", e)
-        return {
-            "status":        "error",
-            "error_message": f"Drug interaction check failed: {e}",
-            "patient_id":    patient_id,
-        }
+        logger.error("analyze_medication_safety error: %s", e)
+        return {"status": "error", "agent": "Pharmacist Expert", "error_message": str(e)}

@@ -1,171 +1,117 @@
 """
-ADA Expert tools — validate a proposed clinical treatment against the
-2026 American Diabetes Association (ADA) Standards of Medical Care.
-
-validate_ada_guidelines  — Cross-references the doctor's proposed treatment
-                           against ADA clinical pathways using an AI model
-                           loaded with ADA knowledge. Returns a structured
-                           validation result: PASSED | WARNING | BLOCKED.
-
-For hackathon: ADA guidelines are embedded in the system prompt (simulated RAG).
-For production: Replace with a real vector DB query against the ADA PDF corpus.
+ADA Expert Tool — Demo Mode
+Validates a doctor's prescription against 2026 ADA Standards of Care.
+Works entirely from the raw clinical transcript. No FHIR or external DB needed.
 """
+import json
 import logging
 import os
 
 import litellm
-from google.adk.tools import ToolContext
-
-from shared.tools.fhir import _get_fhir_context
 
 logger = logging.getLogger(__name__)
 
-# ── ADA Knowledge Base (Simulated RAG — replace with real vector DB in prod) ──
-# Source: ADA Standards of Medical Care in Diabetes 2026
-_ADA_GUIDELINES_CONTEXT = """
-=== ADA Standards of Medical Care in Diabetes 2026 — Clinical Decision Rules ===
+_ADA_RULES = """
+=== ADA Standards of Medical Care 2026 — Key Rules ===
 
-GLYCEMIC TARGETS (Section 6):
-- HbA1c < 7.0% is the general target for most non-pregnant adults.
-- HbA1c < 8.0% is acceptable for elderly patients, limited life expectancy, or severe hypoglycemia risk.
-- HbA1c > 9.0% requires intensification of therapy without delay.
-- HbA1c 7.0–8.0%: Consider adding a second-line agent if lifestyle changes are insufficient.
-- HbA1c 8.0–9.0%: Dual therapy is recommended; SGLT-2 inhibitors or GLP-1 RAs preferred if ASCVD, CKD, or HF present.
-- HbA1c > 9.0% with symptoms: Consider insulin therapy.
+GLYCEMIC TARGETS:
+- HbA1c < 7.0%  → at target, maintain current therapy
+- HbA1c 7-8%    → consider adding second-line agent
+- HbA1c 8-9%    → dual therapy recommended, prefer SGLT-2 or GLP-1 if CKD/ASCVD present
+- HbA1c > 9%    → intensify immediately, consider insulin
 
-FIRST-LINE THERAPY (Section 9):
-- Metformin remains first-line unless contraindicated (eGFR < 30, lactic acidosis risk).
-- For T2DM with established ASCVD, CKD, or HF: GLP-1 RA or SGLT-2 inhibitor as first-line or early add-on.
+FIRST LINE: Metformin (unless eGFR < 30 or lactic acidosis risk)
 
-SECOND-LINE AGENTS (Section 9 — Agent-specific rules):
-- SGLT-2 Inhibitors (Jardiance/Empagliflozin, Farxiga/Dapagliflozin, Invokana/Canagliflozin):
-    VALID for: HbA1c > 7%, ASCVD, CKD (eGFR > 30), heart failure.
-    CONTRAINDICATED if: eGFR < 30, recurrent UTIs, diabetic ketoacidosis risk.
-    PREFERRED for: Heart failure with reduced ejection fraction (HFrEF), CKD.
-- GLP-1 Receptor Agonists (Ozempic/Semaglutide, Trulicity/Dulaglutide, Victoza/Liraglutide):
-    VALID for: HbA1c > 7%, ASCVD, weight reduction needed (BMI > 27).
-    CONTRAINDICATED if: Personal/family history of medullary thyroid carcinoma, MEN2.
+SECOND LINE AGENTS:
+- SGLT-2 Inhibitors (Jardiance/Empagliflozin, Farxiga, Invokana):
+  VALID: HbA1c > 7%, CKD (eGFR 30-60), heart failure, ASCVD
+  BLOCKED: eGFR < 30, recurrent UTIs, DKA risk
+
+- GLP-1 Agonists (Ozempic/Semaglutide, Trulicity, Victoza):
+  VALID: HbA1c > 7%, ASCVD, obesity (BMI > 27)
+  BLOCKED: medullary thyroid cancer history, MEN2
+
 - Sulfonylureas (Glipizide, Glimepiride, Glyburide):
-    VALID for: Cost-sensitive patients, HbA1c > 7%.
-    AVOID if: Sulfa allergy (cross-reactivity risk), elderly (hypoglycemia risk), CKD.
-    NOTE: Glipizide contains a sulfonamide moiety — CONTRAINDICATED in sulfa-allergic patients.
-- DPP-4 Inhibitors (Januvia/Sitagliptin, Tradjenta/Linagliptin):
-    VALID for: Elderly, renal impairment (dose-adjust), low hypoglycemia risk needed.
-    NOTE: Linagliptin does not require renal dose adjustment.
+  VALID: cost-sensitive patients, HbA1c > 7%
+  BLOCKED: Sulfa allergy (cross-reactivity), CKD (eGFR < 45), elderly (hypoglycemia risk)
+  NOTE: Glipizide contains sulfonamide — CONTRAINDICATED in sulfa allergy
+
+- DPP-4 Inhibitors (Januvia/Sitagliptin, Tradjenta):
+  VALID: elderly, renal impairment, low hypoglycemia risk needed
+
 - Insulin:
-    REQUIRED if: HbA1c > 10%, symptomatic hyperglycemia, T1DM.
-    CONSIDER if: HbA1c > 9% uncontrolled on oral agents.
+  REQUIRED: HbA1c > 10%, Type 1 diabetes, symptomatic hyperglycemia
 
-CARDIORENAL PROTECTION (Section 10–11):
-- CKD (eGFR 30–60): SGLT-2 inhibitors recommended for renoprotection.
-- CKD (eGFR < 30): SGLT-2 inhibitors CONTRAINDICATED; use GLP-1 RA instead.
-- ASCVD established: GLP-1 RA or SGLT-2 inhibitor reduces CV mortality — use as first add-on.
-
-BLOOD PRESSURE & LIPIDS:
-- BP target: < 130/80 mmHg for most diabetic patients.
-- Statin therapy required for all T2DM patients age 40–75 with LDL > 70 mg/dL.
-
-LAB MONITORING:
-- HbA1c: Every 3 months if uncontrolled; every 6 months if at target.
-- eGFR + urine albumin: Annually for all T2DM patients.
-- Lipid panel: Annually.
+CARDIORENAL:
+- CKD (eGFR 30-60): SGLT-2 inhibitors preferred for kidney protection
+- CKD (eGFR < 30): SGLT-2 BLOCKED — use GLP-1 instead
+- Established ASCVD/Heart Failure: GLP-1 or SGLT-2 as first add-on
 """
 
-# ── AI validation tool ─────────────────────────────────────────────────────────
 
-def validate_ada_guidelines(
-    proposed_treatment: str,
-    tool_context: ToolContext,
-) -> dict:
+def validate_ada_compliance(clinical_transcript: str) -> dict:
     """
-    Validates a proposed diabetes treatment against the 2026 ADA Standards of Care.
+    Validates the doctor's prescription plan against 2026 ADA Standards of Care.
 
-    This tool acts as a senior endocrinologist cross-referencing the doctor's
-    proposed plan against ADA clinical pathways. It fetches the patient's current
-    conditions and lab results from FHIR, then uses an AI model to determine
-    if the treatment is compliant, requires a warning, or should be blocked.
+    Reads the full clinical transcript, extracts patient diagnosis, lab values
+    (HbA1c, eGFR), comorbidities, and proposed drug, then cross-references
+    against ADA clinical pathways. No external database needed.
 
     Args:
-        proposed_treatment: The doctor's proposed treatment plan or drug prescription.
-                            Example: "Prescribing Jardiance 10mg for Type 2 diabetes,
-                            HbA1c 8.5%"
+        clinical_transcript: Full raw text from doctor notes or encounter transcript.
 
-    Returns a structured dict with:
-        - verdict: "PASSED" | "WARNING" | "BLOCKED"
-        - ada_section: The relevant ADA guideline section
-        - reasoning: Clinical explanation of the decision
-        - suggestion: Alternative or adjusted plan if WARNING/BLOCKED
+    Returns dict with verdict (PASSED/WARNING/BLOCKED), ADA section, reasoning, suggestion.
     """
-    ctx = _get_fhir_context(tool_context)
-    if isinstance(ctx, dict):
-        # FHIR context unavailable — run AI check on proposed treatment alone
-        patient_context = "No FHIR patient data available. Analysing based on proposed treatment text only."
-        patient_id = "unknown"
-    else:
-        fhir_url, fhir_token, patient_id = ctx
-        patient_context = f"Patient ID: {patient_id} | FHIR URL: {fhir_url}"
-
-    logger.info("tool_validate_ada_guidelines patient_id=%s treatment=%s", patient_id, proposed_treatment[:80])
-
-    model = os.getenv("ADA_AGENT_MODEL", os.getenv("HEALTHCARE_AGENT_MODEL", "gemini/gemini-2.5-flash"))
+    logger.info("validate_ada_compliance called")
+    model = os.getenv("ADA_AGENT_MODEL", "gemini/gemini-2.5-flash")
 
     system_prompt = f"""You are a senior endocrinologist and ADA guideline expert.
-Your ONLY job is to validate whether a proposed diabetes treatment complies with the
-2026 ADA Standards of Medical Care.
+Read the clinical transcript, extract diabetes-related facts, and validate
+the proposed prescription against the 2026 ADA Standards of Care.
 
-=== AUTHORITATIVE KNOWLEDGE BASE ===
-{_ADA_GUIDELINES_CONTEXT}
+=== 2026 ADA STANDARDS ===
+{_ADA_RULES}
 
-=== STRICT OUTPUT FORMAT ===
-You MUST respond with ONLY a JSON object. No preamble, no markdown, no explanation outside the JSON.
+=== OUTPUT FORMAT ===
+Respond ONLY with valid JSON. No markdown, no preamble.
 {{
   "verdict": "PASSED" | "WARNING" | "BLOCKED",
-  "ada_section": "<Section number and name from the guidelines above>",
-  "reasoning": "<Clinical explanation in 1-2 sentences>",
-  "suggestion": "<Alternative plan if WARNING or BLOCKED, else null>"
+  "extracted_facts": {{
+    "diagnosis": "<diabetes type + comorbidities found>",
+    "hba1c": "<HbA1c value or not mentioned>",
+    "egfr": "<eGFR or not mentioned>",
+    "proposed_drug": "<drug doctor wants to prescribe>"
+  }},
+  "ada_section": "<relevant ADA section>",
+  "reasoning": "<2 sentence clinical explanation>",
+  "suggestion": "<better alternative, or null if PASSED>"
 }}
 
 VERDICT RULES:
-- PASSED: Treatment fully complies with ADA guidelines for the given clinical context.
-- WARNING: Treatment is valid but a clinically superior option exists per ADA.
-- BLOCKED: Treatment directly contradicts ADA guidelines or presents a contraindication."""
-
-    user_message = f"""Patient Context: {patient_context}
-
-Proposed Treatment: {proposed_treatment}
-
-Validate this treatment against the 2026 ADA Standards of Care and return the JSON verdict."""
+- PASSED  → fully complies with ADA guidelines
+- WARNING → valid but a superior ADA-recommended option exists
+- BLOCKED → direct ADA contraindication — must change plan"""
 
     try:
         response = litellm.completion(
             model=model,
             messages=[
                 {"role": "system", "content": system_prompt},
-                {"role": "user",   "content": user_message},
+                {"role": "user",   "content": f"Clinical Transcript:\n\n{clinical_transcript}"},
             ],
-            max_tokens=400,
-            temperature=0.1,  # Low temperature — this is a safety-critical tool
+            max_tokens=500,
+            temperature=0.1,
         )
-        raw_text = response.choices[0].message.content or ""
-
-        # Strip markdown fences if the model adds them
-        clean = raw_text.strip()
+        raw = response.choices[0].message.content or ""
+        clean = raw.strip()
         if clean.startswith("```"):
             clean = clean.split("```")[1]
             if clean.startswith("json"):
                 clean = clean[4:]
-
-        import json
         result = json.loads(clean.strip())
         result["status"] = "success"
-        result["patient_id"] = patient_id
-        result["proposed_treatment"] = proposed_treatment
+        result["agent"] = "ADA Expert"
         return result
-
     except Exception as e:
-        logger.error("validate_ada_guidelines error: %s", e)
-        return {
-            "status":    "error",
-            "error_message": f"ADA validation failed: {e}",
-            "patient_id": patient_id,
-        }
+        logger.error("validate_ada_compliance error: %s", e)
+        return {"status": "error", "agent": "ADA Expert", "error_message": str(e)}

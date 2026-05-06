@@ -1,3 +1,2 @@
-from .pharmacist_tools import check_drug_interactions
-
-__all__ = ["check_drug_interactions"]
+from .pharmacist_tools import analyze_medication_safety
+__all__ = ["analyze_medication_safety"]

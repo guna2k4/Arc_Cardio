@@ -1,72 +1,88 @@
 """
-orchestrator — Multi-agent orchestrator.
+Clinical Orchestrator — Arc Cardio
+Master agent that coordinates the full clinical copilot workflow.
 
-This agent delegates to specialist sub-agents using ADK's AgentTool.
-Gemini decides which sub-agent to call based on the question.
+PHASE 1 (when doctor pastes transcript):
+  Runs 3 agents simultaneously:
+  1. ADA Expert     → validates prescription against 2026 ADA guidelines
+  2. Pharmacist     → checks drug interactions + allergies
+  3. Insurance      → checks drug coverage + prior auth
 
-Sub-agents run in-process (same Python process, not separate HTTP calls).
-Session state is shared, so FHIR credentials extracted by this agent's
-before_model_callback are available to the healthcare sub-agent's tools.
+PHASE 2 (after doctor clicks Approve):
+  4. Medical Coder  → generates ICD-10 + CPT billing codes
 
-Sub-agents registered:
-  healthcare_fhir_agent  — patient demographics, medications, conditions, observations
-  general_agent          — date/time queries, ICD-10 code lookups
-
-To add another sub-agent:
-  1. Create a new agent package (copy healthcare_agent or general_agent as a template).
-  2. Import its root_agent here.
-  3. Add AgentTool(agent=your_new_agent) to the tools list.
-  4. Update the instruction to describe when to use it.
+The orchestrator synthesizes all results and presents a clear
+summary for the doctor to review before approving.
 """
 import os
-
 from google.adk.agents import Agent
 from google.adk.models.lite_llm import LiteLlm
 from google.adk.tools.agent_tool import AgentTool
 
-from healthcare_agent.agent import root_agent as healthcare_agent
-from general_agent.agent import root_agent as general_agent
-from shared.fhir_hook import extract_fhir_context
+from ada_agent.agent import root_agent as ada_agent
+from pharmacist_agent.agent import root_agent as pharmacist_agent
+from insurance_agent.agent import root_agent as insurance_agent
+from medical_coder_agent.agent import root_agent as medical_coder_agent
 
-# ── Model selection ────────────────────────────────────────────────────────────
-# Set ORCHESTRATOR_MODEL in your .env to switch models.
-#
-# All models are handled via LiteLLM. Use the appropriate prefix:
-#   ORCHESTRATOR_MODEL=gemini/gemini-2.5-flash   (Google AI Studio, default)
-#   ORCHESTRATOR_MODEL=openai/gpt-4o
-#   ORCHESTRATOR_MODEL=anthropic/claude-sonnet-4-6
-#   ORCHESTRATOR_MODEL=vertex_ai/gemini-2.5-flash
-# ──────────────────────────────────────────────────────────────────────────────
-_model_name = os.getenv("ORCHESTRATOR_MODEL", "gemini/gemini-2.5-flash")
-_model = LiteLlm(model=_model_name)
+_model = LiteLlm(model=os.getenv("ORCHESTRATOR_MODEL", "gemini/gemini-2.5-flash"))
 
 root_agent = Agent(
-    name="orchestrator",
+    name="clinical_orchestrator",
     model=_model,
     description=(
-        "A clinical orchestrator that routes questions to the right specialist agent. "
-        "Delegates FHIR patient data queries to healthcare_fhir_agent and "
-        "general clinical queries to general_agent."
+        "Clinical Copilot Orchestrator. Receives the doctor's raw clinical "
+        "transcript and coordinates 4 specialist agents: ADA Expert, "
+        "Pharmacist, Insurance, and Medical Coder."
     ),
     instruction=(
-        "You are a clinical orchestrator. Your job is to route each question to the "
-        "most appropriate specialist agent and return their response.\n\n"
-        "Use healthcare_fhir_agent for:\n"
-        "  - Patient demographics (name, DOB, gender, contacts)\n"
-        "  - Active medications and dosage instructions\n"
-        "  - Active conditions and diagnoses (problem list)\n"
-        "  - Recent observations — vitals, lab results, social history\n\n"
-        "Use general_agent for:\n"
-        "  - Current date and time in any timezone\n"
-        "  - ICD-10-CM code lookups\n\n"
-        "Always tell the user which agent you are calling and why. "
-        "If a sub-agent returns an error, relay it clearly and suggest a resolution."
+        "You are the Arc Cardio Clinical Copilot — a master orchestrator working "
+        "ALONGSIDE a doctor, never replacing them.\n\n"
+
+        "══════════════════════════════════════════\n"
+        "PHASE 1 — When doctor pastes a clinical transcript:\n"
+        "══════════════════════════════════════════\n"
+        "Run ALL THREE of these agents and collect their verdicts:\n"
+        "1. Call ada_expert_agent     → ADA guideline compliance check\n"
+        "2. Call pharmacist_expert_agent → Drug safety + allergy check\n"
+        "3. Call insurance_expert_agent  → Coverage + prior auth check\n\n"
+
+        "After all 3 respond, present a SYNTHESIS like this:\n\n"
+        "╔══════════════════════════════════════════╗\n"
+        "║       ARC CARDIO CLINICAL REVIEW         ║\n"
+        "╚══════════════════════════════════════════╝\n\n"
+        "📋 ADA GUIDELINES: [PASSED/WARNING/BLOCKED]\n"
+        "  → [1 line summary]\n\n"
+        "💊 PHARMACY SAFETY: [SAFE/WARNING/HARD_STOP]\n"
+        "  → [1 line summary]\n\n"
+        "🏥 INSURANCE COVERAGE: [COVERED/PRIOR AUTH/NOT COVERED]\n"
+        "  → [1 line summary]\n\n"
+        "──────────────────────────────────────────\n"
+        "RECOMMENDATION:\n"
+        "[Synthesize all 3 verdicts into one clear recommended action.\n"
+        " If any HARD_STOP or BLOCKED — show the updated safe plan.\n"
+        " If all clear — confirm the doctor's original plan is safe to proceed.]\n"
+        "──────────────────────────────────────────\n"
+        "✅ Type APPROVE to generate billing codes.\n"
+        "✏️  Or tell me what you'd like to change.\n\n"
+
+        "══════════════════════════════════════════\n"
+        "PHASE 2 — When doctor types APPROVE:\n"
+        "══════════════════════════════════════════\n"
+        "1. Call medical_coder_agent with the final approved clinical summary.\n"
+        "2. Present the billing codes clearly.\n"
+        "3. Confirm: 'Clinical note finalized and ready for billing.'\n\n"
+
+        "CRITICAL RULES:\n"
+        "- If Pharmacist says HARD_STOP → clearly block that drug in recommendation.\n"
+        "- If ADA says BLOCKED → clearly flag and suggest the ADA-compliant alternative.\n"
+        "- If Insurance says PRIOR_AUTH → include the PA documentation needed.\n"
+        "- NEVER skip an agent. Always run all 3 in Phase 1.\n"
+        "- You are a COPILOT. The doctor always has final say."
     ),
     tools=[
-        AgentTool(agent=healthcare_agent),
-        AgentTool(agent=general_agent),
+        AgentTool(agent=ada_agent),
+        AgentTool(agent=pharmacist_agent),
+        AgentTool(agent=insurance_agent),
+        AgentTool(agent=medical_coder_agent),
     ],
-    # The orchestrator extracts FHIR context once into session state.
-    # The healthcare sub-agent's tools read from that same shared state.
-    before_model_callback=extract_fhir_context,
 )
